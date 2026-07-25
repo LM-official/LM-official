@@ -1,0 +1,72 @@
+name: Update profile README
+
+on:                       # List of events that trigger the workflow
+  schedule:
+    - cron: "7 22 * * *"  # Daily GitHub runs cron
+  workflow_dispatch:      # Lets you run it on demand from the Actions tab
+  push:                   # Triggers the workflow on push events to this repository main branch
+    branches: [main]
+
+permissions:  # Temporary read/write GITHUB_TOKEN permissions for the workflow to run
+  contents: write
+
+concurrency:
+  group: update-profile-readme
+
+jobs:
+  update:
+    runs-on: ubuntu-latest          # Brand new virtual machine with the latest version of Ubuntu
+    steps:
+      - uses: actions/checkout@v4   # Clone the repository to the virtual machine and leave git credentials configured for the GITHUB_TOKEN
+        with:
+          ref: main                 # The source branch, even when the schedule runs on the profile branch
+          fetch-depth: 0            # Also fetch the previous published commit and its history
+
+      - uses: actions/setup-python@v5                   # Install Python on the virtual machine
+        with:
+          python-version: "3.12"
+
+      - name: Regenerate the projects table
+        env:                                            # Environment variables for the script
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}     # Authenticates API calls
+          GITHUB_USER: ${{ github.repository_owner }}   # Automatically resolve the repository owner username
+        run: python scripts/update_projects.py
+
+      - name: Publish to the profile branch
+        run: |
+          # Bot
+          BOT_EMAIL="41898282+github-actions[bot]@users.noreply.github.com"
+          git config user.name  "github-actions[bot]"
+          git config user.email "$BOT_EMAIL"
+
+          SOURCE=$(git rev-parse HEAD)
+          PUBLISHED=$(git rev-parse --verify --quiet refs/remotes/origin/profile || true)
+          git switch -c profile
+          git add README.md
+
+          # Only replace the generated commit; all manual work must come from main.
+          if [ -n "$PUBLISHED" ] && ! git merge-base --is-ancestor "$PUBLISHED" "$SOURCE"; then
+            PARENT=$(git rev-parse --verify --quiet "$PUBLISHED^" || true)
+            if [ "$(git log -1 --format='%ae' "$PUBLISHED")" != "$BOT_EMAIL" ] ||
+               [ -z "$PARENT" ] || ! git merge-base --is-ancestor "$PARENT" "$SOURCE"; then
+              echo "Refusing to overwrite commits on profile that are missing from main."
+              exit 1
+            fi
+
+            if [ "$PARENT" = "$SOURCE" ]; then
+              # Same source: amend the previous bot commit only if its content has changed.
+              git diff --staged --quiet "$PUBLISHED" && exit 0
+              git reset --soft "$PUBLISHED"
+              git commit --amend --no-edit --reset-author --allow-empty
+              git push --force-with-lease="refs/heads/profile:$PUBLISHED" origin HEAD:refs/heads/profile
+              exit 0
+            fi
+          fi
+
+          # First publication or new source commits: build on the latest main.
+          if ! git diff --staged --quiet; then
+            git commit -m "chore: refresh profile README"
+          fi
+
+          # An explicit lease also protects branch creation and concurrent manual pushes.
+          git push --force-with-lease="refs/heads/profile:$PUBLISHED" origin HEAD:refs/heads/profile
